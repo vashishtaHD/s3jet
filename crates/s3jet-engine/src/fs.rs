@@ -117,6 +117,16 @@ pub async fn write_file_range(file: Arc<File>, offset: u64, data: bytes::Bytes) 
     Ok(())
 }
 
+pub async fn write_file_range_and_recycle(file: Arc<File>, offset: u64, mut buf: crate::pool::PooledBuffer) -> Result<crate::pool::PooledBuffer> {
+    tokio::task::spawn_blocking(move || -> Result<crate::pool::PooledBuffer> {
+        write_all_at(&file, offset, &buf.buf)?;
+        buf.buf.clear();
+        Ok(buf)
+    })
+    .await
+    .map_err(|e| S3JetError::Io(std::io::Error::other(e.to_string())))?
+}
+
 pub fn unique_temp_path(destination: &Path) -> PathBuf {
     let parent = destination.parent().unwrap_or_else(|| Path::new("."));
     let name = destination.file_name().and_then(|s| s.to_str()).unwrap_or("download");
@@ -142,10 +152,12 @@ impl AtomicDownload {
             std::fs::create_dir_all(parent)?;
         }
         let temp_path = unique_temp_path(&destination);
-        if let Some(source) = resume_source {
+        let file = if let Some(source) = resume_source {
             std::fs::copy(source, &temp_path)?;
-        }
-        let file = OpenOptions::new().read(true).write(true).create_new(!temp_path.exists()).open(&temp_path)?;
+            OpenOptions::new().read(true).write(true).open(&temp_path)?
+        } else {
+            OpenOptions::new().read(true).write(true).create_new(true).open(&temp_path)?
+        };
         file.set_len(total_size)?;
         Ok(Self { destination, temp_path, file: Mutex::new(Some(Arc::new(file))), sync_on_close: true, total_size })
     }
@@ -173,14 +185,13 @@ impl AtomicDownload {
         write_file_range(file, offset, data).await
     }
 
+    pub async fn write_range_and_recycle(&self, offset: u64, buf: crate::pool::PooledBuffer) -> Result<crate::pool::PooledBuffer> {
+        let file = self.file.lock().expect("atomic file lock").clone().ok_or_else(|| S3JetError::Aborted("download already closed".into()))?;
+        write_file_range_and_recycle(file, offset, buf).await
+    }
+
     pub fn publish(self) -> Result<()> {
         self.close_file()?;
-        #[cfg(windows)]
-        {
-            if self.destination.exists() {
-                std::fs::remove_file(&self.destination)?;
-            }
-        }
         match std::fs::rename(&self.temp_path, &self.destination) {
             Ok(()) => Ok(()),
             Err(e) => {

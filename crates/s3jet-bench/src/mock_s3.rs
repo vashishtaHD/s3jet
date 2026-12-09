@@ -215,8 +215,17 @@ fn split_bucket_key(path: &str) -> (String, String) {
 }
 
 async fn handle_request(state: Arc<MockState>, req: Request<Incoming>) -> BoxedResponse {
-    if state.faults.slow_down_remaining.load(Ordering::Relaxed) > 0 {
-        state.faults.slow_down_remaining.fetch_sub(1, Ordering::Relaxed);
+    let mut remaining = state.faults.slow_down_remaining.load(Ordering::Relaxed);
+    let slow_down = loop {
+        if remaining == 0 {
+            break false;
+        }
+        match state.faults.slow_down_remaining.compare_exchange_weak(remaining, remaining - 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => break true,
+            Err(actual) => remaining = actual,
+        }
+    };
+    if slow_down {
         return xml_error("SlowDown", "injected slowdown", StatusCode::SERVICE_UNAVAILABLE);
     }
     let method = req.method().clone();
@@ -700,7 +709,8 @@ fn extract_tag_blocks(xml: &str, tag: &str) -> Vec<String> {
     while let Some(a) = xml[pos..].find(&open) {
         let start = pos + a + open.len();
         let Some(b) = xml[start..].find(&close) else { break };
-        out.push(xml[start..start + b].to_string());
+        let raw = &xml[start..start + b];
+        out.push(quick_xml::escape::unescape(raw).map(|text| text.into_owned()).unwrap_or_else(|_| raw.to_string()));
         pos = start + b + close.len();
     }
     out
@@ -714,27 +724,44 @@ fn complete_upload(state: &MockState, bucket: &BucketState, key: &str, upload: &
     if state.faults.embedded_error_complete.load(Ordering::Relaxed) {
         return response(StatusCode::OK, "<Error><Code>InternalError</Code><Message>injected embedded completion error</Message></Error>");
     }
-    let Some((_, up)) = bucket.uploads.remove(upload) else {
+    let Some(up_ref) = bucket.uploads.get(upload) else {
         return xml_error("NoSuchUpload", "upload does not exist", StatusCode::NOT_FOUND);
     };
     let xml = String::from_utf8_lossy(body);
-    let mut requested = BTreeMap::new();
+    let mut requested = Vec::new();
+    let mut previous_part = 0u32;
     for p in extract_tag_blocks(&xml, "Part") {
         let n = extract_tag(&p, "PartNumber").and_then(|x| x.parse::<u32>().ok()).unwrap_or(0);
         let e = extract_tag(&p, "ETag").unwrap_or_default().trim_matches('"').to_string();
-        requested.insert(n, e);
+        if n == 0 || n <= previous_part {
+            return xml_error("InvalidPartOrder", "parts must be in ascending order without duplicates", StatusCode::BAD_REQUEST);
+        }
+        previous_part = n;
+        requested.push((n, e));
+    }
+    if requested.is_empty() {
+        return xml_error("InvalidRequest", "complete multipart request contains no parts", StatusCode::BAD_REQUEST);
     }
     let mut data = Vec::new();
     let mut md5s = Vec::new();
-    for (n, _) in requested {
-        let Some(part) = up.parts.get(&n) else {
+    for (n, requested_etag) in &requested {
+        let Some(part) = up_ref.parts.get(n) else {
             return xml_error("InvalidPart", "missing part", StatusCode::BAD_REQUEST);
         };
+        if &part.etag != requested_etag {
+            return xml_error("InvalidPart", "part ETag does not match uploaded part", StatusCode::BAD_REQUEST);
+        }
         data.extend_from_slice(&part.data);
         md5s.extend_from_slice(&hex::decode(&part.etag).unwrap_or_else(|_| vec![0; 16]));
     }
+    let part_count = requested.len();
+    drop(up_ref);
+    let Some((_, up)) = bucket.uploads.remove(upload) else {
+        return xml_error("NoSuchUpload", "upload does not exist", StatusCode::NOT_FOUND);
+    };
+    drop(up);
     let digest = md5_hex(&md5s);
-    let etag = format!("{digest}-{}", up.parts.len());
+    let etag = format!("{digest}-{part_count}");
     let bytes = Bytes::from(data);
     let obj = StoredObject { data: bytes, etag: etag.clone(), content_type: None, metadata: HashMap::new(), version_id: None, last_modified: now_s3_time() };
     bucket.objects.insert(key.to_string(), obj);
@@ -796,6 +823,12 @@ mod tests {
         let uri: http::Uri = "http://x/a?list-type=2&prefix=a%20b".parse().unwrap();
         let q = query_map(&uri);
         assert_eq!(q["prefix"], "a b");
+    }
+
+    #[test]
+    fn multipart_xml_entities_are_decoded() {
+        let part = "<Part><PartNumber>1</PartNumber><ETag>&#34;0123456789abcdef0123456789abcdef&#34;</ETag></Part>";
+        assert_eq!(extract_tag(part, "ETag").as_deref(), Some("\"0123456789abcdef0123456789abcdef\""));
     }
 
     #[test]

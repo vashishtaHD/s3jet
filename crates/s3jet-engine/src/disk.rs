@@ -3,6 +3,7 @@ use crate::pool::PooledBuffer;
 use bytes::Bytes;
 use s3jet_core::{Result, S3JetError};
 use std::collections::VecDeque;
+use smallvec::SmallVec;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
@@ -10,14 +11,47 @@ use tokio::sync::{OwnedSemaphorePermit, oneshot};
 
 pub enum WriteData {
     Bytes(Bytes),
+    Chunks(SmallVec<[Bytes; 4]>),
     Pooled(PooledBuffer),
 }
 
 impl WriteData {
-    fn as_slice(&self) -> &[u8] {
+    fn write_to(&self, file: &mut std::fs::File) -> std::io::Result<()> {
         match self {
-            Self::Bytes(bytes) => bytes,
-            Self::Pooled(buffer) => &buffer.buf,
+            Self::Bytes(bytes) => file.write_all(bytes),
+            Self::Chunks(chunks) => {
+                if let [single] = chunks.as_slice() {
+                    file.write_all(single)
+                } else {
+                    let mut chunk_index = 0usize;
+                    let mut chunk_offset = 0usize;
+                    while chunk_index < chunks.len() {
+                        let slices: Vec<std::io::IoSlice<'_>> = chunks[chunk_index..]
+                            .iter()
+                            .enumerate()
+                            .map(|(i, chunk)| {
+                                let bytes = if i == 0 { &chunk[chunk_offset..] } else { chunk.as_ref() };
+                                std::io::IoSlice::new(bytes)
+                            })
+                            .collect();
+                        let written = file.write_vectored(&slices)?;
+                        if written == 0 {
+                            return Err(std::io::Error::new(std::io::ErrorKind::WriteZero, "short vectored write"));
+                        }
+                        let mut remaining = written;
+                        while chunk_index < chunks.len() && remaining >= chunks[chunk_index].len() - chunk_offset {
+                            remaining -= chunks[chunk_index].len() - chunk_offset;
+                            chunk_index += 1;
+                            chunk_offset = 0;
+                        }
+                        if chunk_index < chunks.len() {
+                            chunk_offset += remaining;
+                        }
+                    }
+                    Ok(())
+                }
+            }
+            Self::Pooled(buffer) => file.write_all(&buffer.buf),
         }
     }
 }
@@ -129,7 +163,7 @@ fn write_job(job: &WriteJob) -> Result<()> {
     } else {
         std::fs::File::create(&job.destination)?
     };
-    file.write_all(job.data.as_slice())?;
+    job.data.write_to(&mut file)?;
     if job.fsync {
         file.sync_all()?;
     }

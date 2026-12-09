@@ -176,10 +176,9 @@ pub fn sanitize_relative_path(rel_key: &str) -> Result<PathBuf> {
                 "parent traversal: {rel_key}"
             )));
         }
-        let bytes = raw_seg.as_bytes();
-        if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
+        if raw_seg.contains(':') {
             return Err(S3JetError::UnsafePath(format!(
-                "drive prefix: {rel_key}"
+                "drive prefix or alternate data stream: {rel_key}"
             )));
         }
         if raw_seg.ends_with(['.', ' ']) {
@@ -245,7 +244,7 @@ mod tests {
 
     #[test]
     fn traversal_rejected() {
-        for s in ["../x", "a/../../x", "/etc/passwd", "C:/x", "CON", "a/NUL.txt", "x "] {
+        for s in ["../x", "a/../../x", "/etc/passwd", "C:/x", "CON", "a/NUL.txt", "x ", "a/file.txt:ads", "a/:hidden"] {
             assert!(sanitize_relative_path(s).is_err(), "{s}");
         }
         assert_eq!(

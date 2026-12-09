@@ -52,8 +52,17 @@ async fn time_row(name: &'static str, bytes: u64, ops: u64, f: impl std::future:
     Ok(BenchRow { name, elapsed, bytes, ops, peak_mem: peak })
 }
 
-async fn put_many(engine: Arc<TransferEngine>, bucket: &str, prefix: &str, count: usize, size: usize, workers: usize) -> Result<u64> {
-    let data = Bytes::from(vec![7u8; size]);
+fn bench_objects(count: usize, size: usize) -> Arc<Vec<Bytes>> {
+    Arc::new(
+        (0..count)
+            .map(|object| Bytes::from((0..size).map(|offset| dataset_byte(object, offset)).collect::<Vec<_>>()))
+            .collect(),
+    )
+}
+
+async fn put_many(engine: Arc<TransferEngine>, bucket: &str, prefix: &str, objects: Arc<Vec<Bytes>>, workers: usize) -> Result<u64> {
+    let count = objects.len();
+    let size = objects.first().map(|data| data.len()).unwrap_or(0);
     let mut tasks = FuturesUnordered::new();
     let mut next = 0usize;
     let mut bytes = 0u64;
@@ -62,7 +71,7 @@ async fn put_many(engine: Arc<TransferEngine>, bucket: &str, prefix: &str, count
             let client = engine.client.clone();
             let bucket = bucket.to_string();
             let key = format!("{prefix}{next:06}.bin");
-            let data = data.clone();
+            let data = objects[next].clone();
             tasks.push(tokio::spawn(async move { client.put_object(&bucket, &key, data, None, &[]).await }));
             next += 1;
         }
@@ -122,8 +131,9 @@ async fn bench() -> Result<()> {
     let mut rows = Vec::new();
 
     let bytes4 = 1000usize * 4096;
+    let small_objects = bench_objects(1000, 4096);
     let e = engine.clone();
-    rows.push(time_row("upload_1000x4KiB", bytes4 as u64, 1000, async move { put_many(e, "bench", "small/", 1000, 4096, workers).await.map(|_| ()) }).await?);
+    rows.push(time_row("upload_1000x4KiB", bytes4 as u64, 1000, async move { put_many(e, "bench", "small/", small_objects, workers).await.map(|_| ()) }).await?);
     let e = engine.clone();
     rows.push(time_row("download_1000x4KiB", bytes4 as u64, 1000, async move { get_many(e, "bench", "small/", 1000, 4096, workers).await.map(|_| ()) }).await?);
     let e = engine.clone();
@@ -161,8 +171,9 @@ async fn bench() -> Result<()> {
     rows.push(time_row("rm_1000x4KiB", 0, 1000, async move { delete_objects_pipelined(e.client.clone(), "bench", keys, workers, None).await.map(|_| ()) }).await?);
 
     let bytes64 = 1000usize * 65536;
+    let medium_objects = bench_objects(1000, 65536);
     let e = engine.clone();
-    rows.push(time_row("upload_1000x64KiB", bytes64 as u64, 1000, async move { put_many(e, "bench", "medium/", 1000, 65536, workers).await.map(|_| ()) }).await?);
+    rows.push(time_row("upload_1000x64KiB", bytes64 as u64, 1000, async move { put_many(e, "bench", "medium/", medium_objects, workers).await.map(|_| ()) }).await?);
     let e = engine.clone();
     rows.push(time_row("download_1000x64KiB", bytes64 as u64, 1000, async move { get_many(e, "bench", "medium/", 1000, 65536, workers).await.map(|_| ()) }).await?);
 
@@ -236,6 +247,7 @@ impl CompareOp {
 struct ExternalRun {
     elapsed: Duration,
     peak_mem: u64,
+    stdout: String,
 }
 
 struct PeakSampler {
@@ -287,7 +299,9 @@ impl PeakSampler {
 }
 
 fn bench_tools_dir() -> PathBuf {
-    PathBuf::from(r"C:\Users\vashi\AppData\Local\Temp\s3jet-bench-tools")
+    std::env::var_os("S3JET_BENCH_TOOLS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Users\vashi\AppData\Local\Temp\s3jet-bench-tools"))
 }
 
 fn s3jet_exe() -> Result<PathBuf> {
@@ -319,10 +333,17 @@ fn run_external(tool: ExternalTool, args: &[String], cwd: &Path, timeout: Durati
         .env("AWS_DEFAULT_REGION", "us-east-1")
         .env("NO_PROXY", "*")
         .env("no_proxy", "*")
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let start = Instant::now();
     let mut child = command.spawn()?;
+    let mut stdout_reader = child.stdout.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut output = String::new();
+            let _ = pipe.read_to_string(&mut output);
+            output
+        })
+    });
     let mut stderr_reader = child.stderr.take().map(|mut pipe| {
         std::thread::spawn(move || {
             let mut output = String::new();
@@ -336,9 +357,11 @@ fn run_external(tool: ExternalTool, args: &[String], cwd: &Path, timeout: Durati
             let elapsed = start.elapsed();
             let peak_mem = sampler.finish();
             if status.success() {
+                let stdout = stdout_reader.take().and_then(|h| h.join().ok()).unwrap_or_default();
                 let _ = stderr_reader.take().and_then(|h| h.join().ok());
-                return Ok(ExternalRun { elapsed, peak_mem });
+                return Ok(ExternalRun { elapsed, peak_mem, stdout });
             }
+            let _ = stdout_reader.take().and_then(|h| h.join().ok());
             let stderr = stderr_reader.take().and_then(|h| h.join().ok()).unwrap_or_default();
             return Err(s3jet_core::S3JetError::Aborted(format!("{} failed with {status}: {}", tool.name(), stderr.trim())));
         }
@@ -346,6 +369,7 @@ fn run_external(tool: ExternalTool, args: &[String], cwd: &Path, timeout: Durati
             let _ = child.kill();
             let _ = child.wait();
             let _ = sampler.finish();
+            let _ = stdout_reader.take().and_then(|h| h.join().ok());
             let _ = stderr_reader.take().and_then(|h| h.join().ok());
             return Err(s3jet_core::S3JetError::Aborted(format!("{} timed out after {:?}", tool.name(), timeout)));
         }
@@ -353,34 +377,69 @@ fn run_external(tool: ExternalTool, args: &[String], cwd: &Path, timeout: Durati
     }
 }
 
+fn dataset_byte(object_index: usize, offset: usize) -> u8 {
+    let mut x = ((offset as u64) + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        ^ (((object_index as u64) + 1).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    x ^= x >> 29;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 32;
+    (x as u8) | 1
+}
+
+fn dataset_sample_positions(size: usize) -> Vec<usize> {
+    if size == 0 {
+        Vec::new()
+    } else {
+        vec![0, size / 2, size - 1]
+    }
+}
+
+fn verify_file_sample(path: &Path, object_index: usize, size: usize) -> Result<bool> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(_) => return Ok(false),
+    };
+    if file.metadata()?.len() != size as u64 {
+        return Ok(false);
+    }
+    for position in dataset_sample_positions(size) {
+        file.seek(SeekFrom::Start(position as u64))?;
+        let mut byte = [0u8; 1];
+        file.read_exact(&mut byte)?;
+        if byte[0] != dataset_byte(object_index, position) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn write_dataset(dir: &Path, count: usize, size: usize) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let mut present = 0usize;
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_type()?.is_file() && entry.metadata()?.len() == size as u64 {
-            present += 1;
+    if dir.exists() {
+        for i in 0..count {
+            if verify_file_sample(&dir.join(format!("f{i:06}.bin")), i, size)? {
+                present += 1;
+            }
         }
     }
-    let first = dir.join("f000000.bin");
-    let nonzero_existing = std::fs::File::open(&first).ok().and_then(|mut f| {
-        use std::io::Read;
-        let mut b = [0u8; 1];
-        f.read_exact(&mut b).ok().map(|_| b[0] != 0)
-    }).unwrap_or(false);
-    if present == count && nonzero_existing {
+    if present == count {
         return Ok(());
     }
-    let pattern: Vec<u8> = (0usize..1024 * 1024).map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) as u8) | 1).collect();
     use std::io::Write;
+    let mut chunk = vec![0u8; (1024 * 1024).min(size.max(1))];
     for i in 0..count {
         let path = dir.join(format!("f{i:06}.bin"));
         let mut file = std::fs::File::create(&path)?;
-        let mut remaining = size;
-        while remaining > 0 {
-            let len = remaining.min(pattern.len());
-            file.write_all(&pattern[..len])?;
-            remaining -= len;
+        let mut offset = 0usize;
+        while offset < size {
+            let len = chunk.len().min(size - offset);
+            for (index, byte) in chunk[..len].iter_mut().enumerate() {
+                *byte = dataset_byte(i, offset + index);
+            }
+            file.write_all(&chunk[..len])?;
+            offset += len;
         }
     }
     Ok(())
@@ -397,6 +456,39 @@ fn local_stats(dir: &Path) -> Result<(u64, u64)> {
         }
     }
     Ok((count, bytes))
+}
+
+fn verify_local_dataset(dir: &Path, count: usize, size: usize) -> Result<()> {
+    let mut entries = std::fs::read_dir(dir)?
+        .map(|entry| entry.map(|e| e.file_name().to_string_lossy().into_owned()))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort();
+    let expected: Vec<String> = (0..count).map(|i| format!("f{i:06}.bin")).collect();
+    if entries != expected {
+        return Err(s3jet_core::S3JetError::Aborted(format!("download file names differ: got {} entries, expected {count}", entries.len())));
+    }
+    for i in 0..count {
+        if !verify_file_sample(&dir.join(format!("f{i:06}.bin")), i, size)? {
+            return Err(s3jet_core::S3JetError::Aborted(format!("download content verification failed for f{i:06}.bin")));
+        }
+    }
+    Ok(())
+}
+
+async fn verify_remote_sample(client: &S3Client, bucket: &str, prefix: &str, count: usize, size: usize) -> Result<()> {
+    if count == 0 || size == 0 {
+        return Ok(());
+    }
+    for object_index in [0usize, count / 2, count - 1] {
+        let key = format!("{prefix}f{object_index:06}.bin");
+        for position in dataset_sample_positions(size) {
+            let out = client.get_object_range(bucket, &key, position as u64, position as u64, None).await?;
+            if out.data.len() != 1 || out.data[0] != dataset_byte(object_index, position) {
+                return Err(s3jet_core::S3JetError::Aborted(format!("remote content verification failed for {key} at byte {position}")));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn remote_stats(client: &S3Client, bucket: &str, prefix: &str) -> Result<(u64, u64)> {
@@ -426,6 +518,12 @@ async fn clear_prefix(client: &S3Client, bucket: &str, prefix: &str) -> Result<(
         delete_objects_pipelined(Arc::new(client.clone()), bucket, keys, 128, None).await?;
     }
     Ok(())
+}
+
+fn first_decimal_u64(text: &str) -> Option<u64> {
+    let token = text.split_whitespace().find(|token| token.chars().next().is_some_and(|c| c.is_ascii_digit()))?;
+    let digits: String = token.chars().filter(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
 }
 
 fn endpoint_host(endpoint: &str) -> String {
@@ -519,8 +617,22 @@ async fn seed_remote(engine: &Arc<TransferEngine>, dataset: &Path, bucket: &str,
         let file = dataset.join("f000000.bin");
         engine.upload_file(file, bucket, &format!("{prefix}f000000.bin")).await?;
     } else {
-        put_many(engine.clone(), bucket, prefix, count, size, 256).await?;
+        let mut tasks = FuturesUnordered::new();
+        let mut next = 0usize;
+        while next < count || !tasks.is_empty() {
+            while next < count && tasks.len() < 32 {
+                let client = engine.client.clone();
+                let bucket = bucket.to_string();
+                let key = format!("{prefix}f{next:06}.bin");
+                let data = Bytes::from(std::fs::read(dataset.join(format!("f{next:06}.bin")))?);
+                tasks.push(tokio::spawn(async move { client.put_object(&bucket, &key, data, None, &[]).await }));
+                next += 1;
+            }
+            let Some(joined) = tasks.next().await else { break };
+            joined.map_err(|e| s3jet_core::S3JetError::Io(std::io::Error::other(e.to_string())))??;
+        }
     }
+    debug_assert!(size > 0);
     Ok(())
 }
 
@@ -556,52 +668,70 @@ async fn measure_compare_op(
     let result = run_external(tool, &args, cwd, timeout);
 
     let expected_bytes = (count * size) as u64;
-    match (result, op) {
+    let verification: Result<ExternalRun> = async {
+        match (result, op) {
         (Ok(run), CompareOp::Upload) => {
             let (n, b) = remote_stats(&engine.client, &bucket, "data/").await?;
             if n != count as u64 || b != expected_bytes {
-                return Err(s3jet_core::S3JetError::Aborted(format!("{} upload verification failed: objects={n} bytes={b}", tool.name())));
+                Err(s3jet_core::S3JetError::Aborted(format!("{} upload verification failed: objects={n} bytes={b}", tool.name())))
+            } else {
+                verify_remote_sample(&engine.client, &bucket, "data/", count, size).await?;
+                clear_prefix(&engine.client, &bucket, "data/").await?;
+                Ok(run)
             }
-            clear_prefix(&engine.client, &bucket, "data/").await?;
-            Ok(run)
         }
         (Ok(run), CompareOp::Download) => {
             let (n, b) = local_stats(&run_dir)?;
             if n != count as u64 || b != expected_bytes {
-                return Err(s3jet_core::S3JetError::Aborted(format!("{} download verification failed: files={n} bytes={b}", tool.name())));
+                Err(s3jet_core::S3JetError::Aborted(format!("{} download verification failed: files={n} bytes={b}", tool.name())))
+            } else {
+                verify_local_dataset(&run_dir, count, size)?;
+                clear_prefix(&engine.client, &bucket, "data/").await?;
+                Ok(run)
             }
-            clear_prefix(&engine.client, &bucket, "data/").await?;
-            Ok(run)
         }
         (Ok(run), CompareOp::Ls | CompareOp::Du) => {
             let (n, b) = remote_stats(&engine.client, &bucket, "data/").await?;
             if n != count as u64 || b != expected_bytes {
-                return Err(s3jet_core::S3JetError::Aborted(format!("{} listing verification failed: objects={n} bytes={b}", tool.name())));
+                Err(s3jet_core::S3JetError::Aborted(format!("{} listing verification failed: objects={n} bytes={b}", tool.name())))
+            } else if op == CompareOp::Ls && run.stdout.lines().filter(|line| !line.trim().is_empty()).count() != count {
+                Err(s3jet_core::S3JetError::Aborted(format!("{} ls output verification failed: {} lines", tool.name(), run.stdout.lines().count())))
+            } else if op == CompareOp::Du && first_decimal_u64(&run.stdout) != Some(expected_bytes) {
+                Err(s3jet_core::S3JetError::Aborted(format!("{} du output verification failed: stdout={:?}, expected {expected_bytes} bytes", tool.name(), run.stdout.trim())))
+            } else {
+                clear_prefix(&engine.client, &bucket, "data/").await?;
+                Ok(run)
             }
-            clear_prefix(&engine.client, &bucket, "data/").await?;
-            Ok(run)
         }
         (Ok(run), CompareOp::Sync) => {
             let (n, b) = remote_stats(&engine.client, &bucket, "dst/").await?;
             if n != count as u64 || b != expected_bytes {
-                return Err(s3jet_core::S3JetError::Aborted(format!("{} sync verification failed: objects={n} bytes={b}", tool.name())));
+                Err(s3jet_core::S3JetError::Aborted(format!("{} sync verification failed: objects={n} bytes={b}", tool.name())))
+            } else {
+                verify_remote_sample(&engine.client, &bucket, "dst/", count, size).await?;
+                clear_prefix(&engine.client, &bucket, "src/").await?;
+                clear_prefix(&engine.client, &bucket, "dst/").await?;
+                Ok(run)
             }
-            clear_prefix(&engine.client, &bucket, "src/").await?;
-            clear_prefix(&engine.client, &bucket, "dst/").await?;
-            Ok(run)
         }
         (Ok(run), CompareOp::Rm) => {
             let (n, _) = remote_stats(&engine.client, &bucket, "data/").await?;
             if n != 0 {
-                return Err(s3jet_core::S3JetError::Aborted(format!("{} rm verification failed: {n} objects remain", tool.name())));
+                Err(s3jet_core::S3JetError::Aborted(format!("{} rm verification failed: {n} objects remain", tool.name())))
+            } else {
+                Ok(run)
             }
-            Ok(run)
         }
         (Err(e), _) => Err(e),
+        }
+    }.await;
+    if run_dir.exists() {
+        std::fs::remove_dir_all(&run_dir)?;
     }
+    verification
 }
 
-fn summarize_runs(runs: &[ExternalRun], bytes: u64, ops: u64) -> (f64, f64, f64, f64, u64) {
+fn summarize_runs(runs: &[ExternalRun], bytes: u64, ops: u64) -> (f64, f64, f64, f64, f64, f64, u64) {
     let measured: Vec<f64> = runs.iter().skip(if runs.len() > 1 { 1 } else { 0 }).map(|r| r.elapsed.as_secs_f64()).collect();
     let mut sorted = measured.clone();
     sorted.sort_by(|a, b| a.total_cmp(b));
@@ -615,8 +745,10 @@ fn summarize_runs(runs: &[ExternalRun], bytes: u64, ops: u64) -> (f64, f64, f64,
     let mean = if measured.is_empty() { 0.0 } else { measured.iter().sum::<f64>() / measured.len() as f64 };
     let mib_s = if median > 0.0 { bytes as f64 / 1024.0 / 1024.0 / median } else { 0.0 };
     let ops_s = if median > 0.0 { ops as f64 / median } else { 0.0 };
+    let min = sorted.first().copied().unwrap_or(0.0);
+    let max = sorted.last().copied().unwrap_or(0.0);
     let peak = runs.iter().map(|r| r.peak_mem).max().unwrap_or(0);
-    (median * 1000.0, mean * 1000.0, mib_s, ops_s, peak)
+    (median * 1000.0, mean * 1000.0, min * 1000.0, max * 1000.0, mib_s, ops_s, peak)
 }
 
 async fn compare() -> Result<()> {
@@ -671,7 +803,7 @@ async fn compare() -> Result<()> {
         ("1000x64KiB", medium.as_path(), 1000, 64 * 1024, false, vec![CompareOp::Upload, CompareOp::Download, CompareOp::Rm]),
         ("1000x1MiB", one_mib.as_path(), 1000, 1024 * 1024, false, vec![CompareOp::Upload, CompareOp::Download, CompareOp::Rm]),
         ("1x512MiB", large.as_path(), 1, 512 * 1024 * 1024, false, vec![CompareOp::Upload, CompareOp::Download, CompareOp::Rm]),
-        ("1x512MiB-c16", large.as_path(), 1, 512 * 1024 * 1024, true, vec![CompareOp::Upload, CompareOp::Download, CompareOp::Rm]),
+        ("1x512MiB-c16", large.as_path(), 1, 512 * 1024 * 1024, true, vec![CompareOp::Upload, CompareOp::Download]),
     ];
     for (label, dataset, count, size, tuned_c16, ops) in workloads {
         for op in ops {
@@ -690,7 +822,7 @@ async fn compare() -> Result<()> {
         }
     }
 
-    println!("\ncomparison                         tool       median_ms    mean_ms      MiB/s       ops/s   peak_mem_mib");
+    println!("\ncomparison                         tool       median_ms    mean_ms      min_ms      max_ms      MiB/s       ops/s   peak_mem_mib");
     let mut medians: BTreeMap<(String, String), BTreeMap<String, f64>> = BTreeMap::new();
     for (key, runs) in &results {
         let mut parts = key.split(' ');
@@ -699,9 +831,9 @@ async fn compare() -> Result<()> {
         let tool = parts.next().unwrap_or("");
         let (count, size) = if label.starts_with("1x512MiB") { (1u64, 512u64 * 1024 * 1024) } else if label == "1000x1MiB" { (1000, 1024 * 1024) } else if label == "1000x64KiB" { (1000, 64 * 1024) } else { (1000, 4 * 1024) };
         let data_bytes = match op { "ls" | "rm" => 0, _ => count * size };
-        let (median, mean, mib_s, ops_s, peak) = summarize_runs(runs, data_bytes, count);
+        let (median, mean, min, max, mib_s, ops_s, peak) = summarize_runs(runs, data_bytes, count);
         medians.entry((label.to_string(), op.to_string())).or_default().insert(tool.to_string(), median);
-        println!("{:<32} {:<10} {:>10.2} {:>10.2} {:>11.2} {:>11.2} {:>13.2}", format!("{label} {op}"), tool, median, mean, mib_s, ops_s, peak as f64 / 1024.0 / 1024.0);
+        println!("{:<32} {:<10} {:>10.2} {:>10.2} {:>10.2} {:>10.2} {:>11.2} {:>11.2} {:>13.2}", format!("{label} {op}"), tool, median, mean, min, max, mib_s, ops_s, peak as f64 / 1024.0 / 1024.0);
     }
 
     println!("\nworkload                         s3jet_vs_s5cmd   s3jet_vs_s3cmd");

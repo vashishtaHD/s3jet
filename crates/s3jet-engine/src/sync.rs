@@ -92,6 +92,7 @@ async fn collect_s3(engine: &TransferEngine, bucket: &str, prefix: &str) -> Resu
     let mut out = BTreeMap::new();
     let mut token = None;
     let mut marker = None;
+    let mut last_key: Option<String> = None;
     loop {
         let result = if engine.client.config.use_list_objects_v1 {
             engine.client.list_objects_v1(bucket, prefix, None, Some(1000), marker.as_deref()).await
@@ -103,6 +104,7 @@ async fn collect_s3(engine: &TransferEngine, bucket: &str, prefix: &str) -> Resu
             Err(_) => return Ok((out, false)),
         };
         for obj in page.objects {
+            last_key = Some(obj.key.clone());
             if obj.key.ends_with('/') && obj.size == 0 {
                 continue;
             }
@@ -117,11 +119,17 @@ async fn collect_s3(engine: &TransferEngine, bucket: &str, prefix: &str) -> Resu
             break;
         }
         if engine.client.config.use_list_objects_v1 {
-            marker = page.next_marker.or_else(|| out.keys().last().map(|x| format!("{prefix}{x}")));
-            if marker.is_none() { break; }
+            let next = page.next_marker.or_else(|| last_key.clone());
+            if next.is_none() || next == marker {
+                return Ok((out, false));
+            }
+            marker = next;
         } else {
-            token = page.next_continuation_token;
-            if token.is_none() { break; }
+            let next = page.next_continuation_token;
+            if next.is_none() || next == token {
+                return Ok((out, false));
+            }
+            token = next;
         }
     }
     Ok((out, true))
@@ -200,17 +208,25 @@ fn changed(src: &SyncEntry, dst: Option<&SyncEntry>, mode: SyncMode) -> bool {
 }
 
 pub async fn sync(engine: &TransferEngine, source: &SyncEndpoint, dest: &SyncEndpoint, filter: &FilterEngine, opts: SyncOptions) -> Result<SyncStats> {
+    if let SyncEndpoint::Local { root } = source {
+        if !root.exists() {
+            return Err(S3JetError::Io(std::io::Error::new(std::io::ErrorKind::NotFound, format!("sync source does not exist: {}", root.display()))));
+        }
+    }
     let mut md5_cache = load_md5_cache(opts.cache_file.as_ref());
     let check_md5 = opts.mode == SyncMode::CheckMd5;
     let source_future = collect_endpoint(engine, source, opts.follow_symlinks, check_md5, md5_cache.clone());
     let dest_future = collect_endpoint(engine, dest, opts.follow_symlinks, check_md5, md5_cache.clone());
     let (source_result, dest_result) = tokio::join!(source_future, dest_future);
     let (src_map, complete, source_cache) = source_result?;
-    let (dst_map, _, dest_cache) = dest_result?;
+    let (dst_map, dest_complete, dest_cache) = dest_result?;
     md5_cache.extend(source_cache);
     md5_cache.extend(dest_cache);
     if !complete {
         return Err(S3JetError::Aborted("source inventory incomplete; refusing sync and delete operations".into()));
+    }
+    if opts.delete && !dest_complete {
+        return Err(S3JetError::Aborted("destination inventory incomplete; refusing sync delete operations".into()));
     }
 
     let filtered_src: BTreeMap<_, _> = src_map.into_iter().filter(|(rel, _)| filter.allows(rel)).collect();

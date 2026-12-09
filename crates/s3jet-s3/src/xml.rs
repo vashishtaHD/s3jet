@@ -163,11 +163,11 @@ impl XmlNode {
     }
 
     fn child_text(&self, name: &str) -> Option<String> {
-        self.child(name).map(|n| n.text.trim().to_string()).filter(|s| !s.is_empty())
+        self.child(name).map(|n| n.text.clone()).filter(|s| !s.is_empty())
     }
 
     fn own_text(&self) -> String {
-        self.text.trim().to_string()
+        self.text.clone()
     }
 }
 
@@ -249,11 +249,11 @@ fn parse_document(xml: &str) -> Result<XmlNode> {
 }
 
 fn bool_text(node: &XmlNode, name: &str) -> bool {
-    node.child_text(name).is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    node.child_text(name).is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
 }
 
 fn u64_text(node: &XmlNode, name: &str) -> u64 {
-    node.child_text(name).and_then(|v| v.parse().ok()).unwrap_or(0)
+    node.child_text(name).and_then(|v| v.trim().parse().ok()).unwrap_or(0)
 }
 
 fn find_descendant<'a>(node: &'a XmlNode, name: &str) -> Option<&'a XmlNode> {
@@ -320,7 +320,7 @@ fn push_ref_text(node_text: &mut String, e: &quick_xml::events::BytesRef<'_>) ->
     Ok(())
 }
 
-fn streaming_list_objects(xml_text: &str) -> Result<ListObjectsResult> {
+fn streaming_list_objects(xml_text: &str, expected_root: &str) -> Result<ListObjectsResult> {
     let mut reader = Reader::from_str(xml_text);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
@@ -329,11 +329,18 @@ fn streaming_list_objects(xml_text: &str) -> Result<ListObjectsResult> {
     let mut out = ListObjectsResult::default();
     let mut current: Option<ObjectInfo> = None;
     let mut in_prefix = false;
+    let mut root_name: Option<String> = None;
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 let name = local_name(&event_name(e.name().as_ref())).to_string();
                 path.push(name.clone());
+                if path.len() == 1 {
+                    root_name = Some(name.clone());
+                    if name != expected_root {
+                        return Err(S3JetError::Xml(format!("unexpected list objects root {name}, expected {expected_root}")));
+                    }
+                }
                 text.clear();
                 if path.len() == 2 && path[1] == "Contents" {
                     current = Some(ObjectInfo::default());
@@ -354,13 +361,14 @@ fn streaming_list_objects(xml_text: &str) -> Result<ListObjectsResult> {
             Ok(Event::CData(e)) => text.push_str(&String::from_utf8_lossy(&e)),
             Ok(Event::End(e)) => {
                 let name = local_name(&event_name(e.name().as_ref())).to_string();
-                let value = text.trim();
+                let value = text.as_str();
+                let scalar = value.trim();
                 if let Some(obj) = current.as_mut() {
                     match name.as_str() {
                         "Key" => obj.key = value.to_string(),
                         "LastModified" => obj.last_modified = Some(value.to_string()),
                         "ETag" => obj.etag = Some(value.trim_matches('"').to_string()),
-                        "Size" => obj.size = value.parse().unwrap_or(0),
+                        "Size" => obj.size = scalar.parse().unwrap_or(0),
                         "StorageClass" => obj.storage_class = Some(value.to_string()),
                         _ => {}
                     }
@@ -370,7 +378,7 @@ fn streaming_list_objects(xml_text: &str) -> Result<ListObjectsResult> {
                     match name.as_str() {
                         "NextContinuationToken" => out.next_continuation_token = (!value.is_empty()).then(|| value.to_string()),
                         "NextMarker" => out.next_marker = (!value.is_empty()).then(|| value.to_string()),
-                        "IsTruncated" => out.is_truncated = matches!(value.to_ascii_lowercase().as_str(), "true" | "1"),
+                        "IsTruncated" => out.is_truncated = matches!(scalar.to_ascii_lowercase().as_str(), "true" | "1"),
                         _ => {}
                     }
                 }
@@ -392,6 +400,9 @@ fn streaming_list_objects(xml_text: &str) -> Result<ListObjectsResult> {
     }
     if current.is_some() || !path.is_empty() {
         return Err(S3JetError::Xml("unterminated list objects XML".into()));
+    }
+    if root_name.as_deref() != Some(expected_root) {
+        return Err(S3JetError::Xml(format!("missing list objects root {expected_root}")));
     }
     Ok(out)
 }
@@ -419,12 +430,13 @@ fn streaming_delete_objects(xml_text: &str) -> Result<DeleteObjectsResult> {
             Ok(Event::CData(e)) => text.push_str(&String::from_utf8_lossy(&e)),
             Ok(Event::End(e)) => {
                 let name = local_name(&event_name(e.name().as_ref())).to_string();
-                let value = text.trim();
+                let value = text.as_str();
+                let scalar = value.trim();
                 if let Some(item) = deleted.as_mut() {
                     match name.as_str() {
                         "Key" => item.key = value.to_string(),
                         "VersionId" => item.version_id = (!value.is_empty()).then(|| value.to_string()),
-                        "DeleteMarker" => item.delete_marker = matches!(value.to_ascii_lowercase().as_str(), "true" | "1"),
+                        "DeleteMarker" => item.delete_marker = matches!(scalar.to_ascii_lowercase().as_str(), "true" | "1"),
                         _ => {}
                     }
                 } else if let Some(item) = error.as_mut() {
@@ -456,11 +468,14 @@ fn streaming_delete_objects(xml_text: &str) -> Result<DeleteObjectsResult> {
 }
 
 pub fn parse_list_objects(xml: &str) -> Result<ListObjectsResult> {
-    streaming_list_objects(xml)
+    streaming_list_objects(xml, "ListBucketResult")
 }
 
 pub fn parse_list_object_versions(xml: &str) -> Result<ListObjectsResult> {
     let root = parse_document(xml)?;
+    if root.name != "ListVersionsResult" {
+        return Err(S3JetError::Xml(format!("unexpected list versions root {}, expected ListVersionsResult", root.name)));
+    }
     let mut out = ListObjectsResult {
         next_marker: root.child_text("NextKeyMarker"),
         next_version_id_marker: root.child_text("NextVersionIdMarker"),
@@ -835,11 +850,20 @@ pub fn cloudfront_invalidation_xml(paths: &[String], caller_reference: &str) -> 
 }
 
 pub fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\r' => out.push_str("&#13;"),
+            '\n' => out.push_str("&#10;"),
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -881,5 +905,22 @@ mod tests {
     #[test]
     fn parses_self_closing_location() {
         assert_eq!(parse_location("<LocationConstraint xmlns=\"x\"/>").unwrap(), "");
+    }
+
+    #[test]
+    fn object_keys_preserve_space_and_control_characters() {
+        let key = "  leading/trailing \r\n&.bin  ";
+        let x = format!("<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>{}</Key><Size> 1 </Size></Contents><NextContinuationToken> token&#13; </NextContinuationToken></ListBucketResult>", xml_escape(key));
+        let r = parse_list_objects(&x).unwrap();
+        assert_eq!(r.objects[0].key, key);
+        assert_eq!(r.objects[0].size, 1);
+        assert_eq!(r.next_continuation_token.as_deref(), Some(" token\r "));
+    }
+
+    #[test]
+    fn rejects_non_s3_listing_roots() {
+        assert!(parse_list_objects("<html><body>not s3</body></html>").is_err());
+        assert!(parse_list_objects("").is_err());
+        assert!(parse_list_object_versions("<ListBucketResult></ListBucketResult>").is_err());
     }
 }

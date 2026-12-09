@@ -400,3 +400,110 @@ async fn sync_default_mode_requires_strictly_newer_source() {
     assert_eq!(st.transferred, 1);
     assert_eq!(std::fs::read(&dst).unwrap(), b"new!");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn dry_run_cp_mv_and_rm_make_no_mutations() {
+    let server = MockS3Server::start().await.unwrap();
+    let b = unique("dryrun");
+    server.create_bucket(&b);
+    let dir = tempdir("dryrun");
+    let file = dir.join("source.txt");
+    std::fs::write(&file, b"dry-run-data").unwrap();
+    let remote = format!("s3://{b}/source.txt");
+
+    assert_eq!(cli(&server.endpoint, &["cp", "--dry-run", file.to_str().unwrap(), &remote]).await, 0);
+    assert!(!server.state.buckets.get(&b).unwrap().objects.contains_key("source.txt"));
+
+    server.put_object(&b, "source.txt", "dry-run-data");
+    assert_eq!(cli(&server.endpoint, &["rm", "--dry-run", &remote]).await, 0);
+    assert!(server.state.buckets.get(&b).unwrap().objects.contains_key("source.txt"));
+
+    assert_eq!(cli(&server.endpoint, &["mv", "--dry-run", &remote, &format!("s3://{b}/moved.txt")]).await, 0);
+    let bucket = server.state.buckets.get(&b).unwrap();
+    assert!(bucket.objects.contains_key("source.txt"));
+    assert!(!bucket.objects.contains_key("moved.txt"));
+    drop(bucket);
+
+    let local_copy = dir.join("copied.txt");
+    assert_eq!(cli(&server.endpoint, &["cp", "--dry-run", file.to_str().unwrap(), local_copy.to_str().unwrap()]).await, 0);
+    assert!(!local_copy.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn s3_to_local_mv_deletes_source_after_download() {
+    let server = MockS3Server::start().await.unwrap();
+    let b = unique("mvlocal");
+    server.create_bucket(&b);
+    server.put_object(&b, "move-me.txt", "moved bytes");
+    let dir = tempdir("mvlocal");
+    let code = cli(&server.endpoint, &["mv", &format!("s3://{b}/move-me.txt"), dir.to_str().unwrap()]).await;
+    assert_eq!(code, 0);
+    assert_eq!(std::fs::read(dir.join("move-me.txt")).unwrap(), b"moved bytes");
+    assert!(!server.state.buckets.get(&b).unwrap().objects.contains_key("move-me.txt"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn small_pool_multipart_download_does_not_deadlock() {
+    let server = MockS3Server::start().await.unwrap();
+    let b = unique("pooldeadlock");
+    server.create_bucket(&b);
+    let data = vec![0x5au8; 12 * 1024 * 1024];
+    server.put_object(&b, "large.bin", data.clone());
+    let c = client(&server.endpoint).await.unwrap();
+    let e = TransferEngine::new(
+        c,
+        BufferPool::new(2 * 1024 * 1024),
+        TransferOptions { part_size: Some(5 * 1024 * 1024), concurrency: Some(1), numworkers: 4, ..TransferOptions::default() },
+    );
+    let dst = tempdir("pooldeadlock").join("download.bin");
+    let size = data.len() as u64;
+    tokio::time::timeout(std::time::Duration::from_secs(15), e.download_object(&b, "large.bin", dst.clone(), Some(size), None))
+        .await
+        .expect("multipart download deadlocked")
+        .unwrap();
+    assert_eq!(std::fs::read(dst).unwrap(), data);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disable_multipart_uploads_large_file_as_single_put() {
+    let server = MockS3Server::start().await.unwrap();
+    let b = unique("singleput");
+    server.create_bucket(&b);
+    let c = client(&server.endpoint).await.unwrap();
+    let e = TransferEngine::new(
+        c,
+        BufferPool::new(32 * 1024 * 1024),
+        TransferOptions { part_size: Some(5 * 1024 * 1024), disable_multipart: true, numworkers: 4, ..TransferOptions::default() },
+    );
+    let dir = tempdir("singleput");
+    let src = dir.join("large.bin");
+    let data = vec![0x33u8; 6 * 1024 * 1024 + 13];
+    std::fs::write(&src, &data).unwrap();
+    e.upload_file(src, &b, "large.bin").await.unwrap();
+    let bucket = server.state.buckets.get(&b).unwrap();
+    let stored = bucket.objects.get("large.bin").unwrap();
+    assert_eq!(stored.data.as_ref(), data.as_slice());
+    assert!(!stored.etag.contains('-'));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gcs_provider_delete_uses_individual_delete_requests() {
+    let server = MockS3Server::start().await.unwrap();
+    let b = unique("gcsdelete");
+    server.create_bucket(&b);
+    server.put_object(&b, "a.txt", "a");
+    server.put_object(&b, "b.txt", "b");
+    let mut config = S3ClientConfig {
+        endpoint_url: Some(server.endpoint.clone()),
+        region: "us-east-1".into(),
+        credentials: Some(Credentials::new("test", "test")),
+        max_retries: 2,
+        transport: TransportConfig::default(),
+        ..S3ClientConfig::default()
+    };
+    config.provider = s3jet_core::ProviderCapabilities::for_kind(s3jet_core::ProviderKind::Gcs);
+    let c = Arc::new(S3Client::new(config).unwrap());
+    let stats = delete_objects_pipelined(c, &b, vec!["a.txt".into(), "b.txt".into()], 8, None).await.unwrap();
+    assert_eq!(stats.deleted, 2);
+    assert!(server.state.buckets.get(&b).unwrap().objects.is_empty());
+}

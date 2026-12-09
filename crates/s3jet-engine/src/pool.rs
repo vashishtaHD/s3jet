@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 pub fn default_memory_budget() -> usize {
-    1024 * 1024 * 1024
+    96 * 1024 * 1024
 }
 
 #[derive(Clone)]
@@ -12,6 +12,7 @@ pub struct BufferPool {
     budget: Arc<Semaphore>,
     budget_size: usize,
     free: Arc<Mutex<BTreeMap<usize, Vec<Vec<u8>>>>>,
+    cached_bytes: Arc<Mutex<usize>>,
 }
 
 pub struct PooledBuffer {
@@ -32,10 +33,18 @@ impl Drop for PooledBuffer {
         let mut buf = std::mem::take(&mut self.buf);
         buf.clear();
         if buf.capacity() == self.class {
-            if let Ok(mut free) = self.pool.free.lock() {
-                let list = free.entry(self.class).or_default();
-                if list.len() < 256 {
-                    list.push(buf);
+            let cache_cap = (self.pool.budget_size / 2).min(64 * 1024 * 1024);
+            let mut cached = match self.pool.cached_bytes.lock() {
+                Ok(cached) => cached,
+                Err(_) => return,
+            };
+            if self.class <= cache_cap.saturating_sub(*cached) {
+                if let Ok(mut free) = self.pool.free.lock() {
+                    let list = free.entry(self.class).or_default();
+                    if list.len() < 256 {
+                        *cached += self.class;
+                        list.push(buf);
+                    }
                 }
             }
         }
@@ -48,6 +57,7 @@ impl BufferPool {
             budget: Arc::new(Semaphore::new(byte_budget)),
             budget_size: byte_budget,
             free: Arc::new(Mutex::new(BTreeMap::new())),
+            cached_bytes: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -65,9 +75,15 @@ impl BufferPool {
         }
         let permit = self.budget.clone().acquire_many_owned(class.try_into().map_err(|_| S3JetError::Config("buffer size exceeds semaphore capacity units".into()))?).await
             .map_err(|_| S3JetError::Aborted("memory budget semaphore closed".into()))?;
-        let mut buf = self.free.lock().ok()
-            .and_then(|mut free| free.get_mut(&class).and_then(|v| v.pop()))
-            .unwrap_or_else(|| Vec::with_capacity(class));
+        let cached_buf = self.free.lock().ok()
+            .and_then(|mut free| free.get_mut(&class).and_then(|v| v.pop()));
+        let was_cached = cached_buf.is_some();
+        let mut buf = cached_buf.unwrap_or_else(|| Vec::with_capacity(class));
+        if was_cached {
+            if let Ok(mut cached) = self.cached_bytes.lock() {
+                *cached = (*cached).saturating_sub(class);
+            }
+        }
         buf.clear();
         Ok(PooledBuffer { buf, class, pool: self.clone(), _permit: permit })
     }
@@ -82,9 +98,8 @@ pub fn parse_memory_limit(s: &str) -> Result<usize> {
     else if let Some(x) = lower.strip_suffix('g') { (x, 1024usize.pow(3)) }
     else if let Some(x) = lower.strip_suffix('m') { (x, 1024usize.pow(2)) }
     else { (lower.as_str(), 1) };
-    num.parse::<usize>()
-        .map(|n| n * mult)
-        .map_err(|e| S3JetError::Config(format!("invalid memory limit {s}: {e}")))
+    let n = num.parse::<usize>().map_err(|e| S3JetError::Config(format!("invalid memory limit {s}: {e}")))?;
+    n.checked_mul(mult).ok_or_else(|| S3JetError::Config(format!("memory limit {s} overflows usize")))
 }
 
 #[cfg(test)]

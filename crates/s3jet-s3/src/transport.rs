@@ -60,12 +60,13 @@ impl MultiIpConnector {
         let mut last_err = None;
         for i in 0..addrs.len() {
             let addr = addrs[(start + i) % addrs.len()];
-            match TcpStream::connect(addr).await {
-                Ok(s) => {
+            match tokio::time::timeout(Duration::from_secs(15), TcpStream::connect(addr)).await {
+                Ok(Ok(s)) => {
                     let _ = s.set_nodelay(true);
                     return Ok(s);
                 }
-                Err(e) => last_err = Some(e),
+                Ok(Err(e)) => last_err = Some(e),
+                Err(_) => last_err = Some(std::io::Error::new(std::io::ErrorKind::TimedOut, format!("connect to {addr} timed out"))),
             }
         }
         Err(last_err.unwrap_or_else(|| std::io::Error::other("no connectable address")))
@@ -207,7 +208,7 @@ impl ServerCertVerifier for NoHostnameVerifier {
     ) -> std::result::Result<ServerCertVerified, rustls::Error> {
         match self.inner.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now) {
             Ok(valid) => Ok(valid),
-            Err(rustls::Error::InvalidCertificate(CertificateError::NotValidForName)) => Ok(ServerCertVerified::assertion()),
+            Err(rustls::Error::InvalidCertificate(CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. })) => Ok(ServerCertVerified::assertion()),
             Err(e) => Err(e),
         }
     }

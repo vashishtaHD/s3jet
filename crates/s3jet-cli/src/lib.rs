@@ -769,18 +769,20 @@ async fn execute_command_with_engine(global: Arc<GlobalOpts>, command: Commands,
             Commands::Cp(_) => { cmd_cp(&engine, &args, &global, &filter).await?; }
             Commands::Mv(_) => {
                 let copied = cmd_cp(&engine, &args, &global, &filter).await?;
-                if let Some(src) = args.first() {
-                    if src.starts_with("s3://") {
-                        let uri = require_s3(Some(src), "mv source")?;
-                        let targets: Vec<_> = copied.into_iter().map(s3jet_s3::DeleteTarget::new).collect();
-                        if !targets.is_empty() {
-                            delete_objects_pipelined(engine.client.clone(), &uri.bucket, targets, global.numworkers, global.max_delete).await?;
-                        }
-                    } else {
-                        for path in copied {
-                            let p = PathBuf::from(path);
-                            if p.is_file() {
-                                std::fs::remove_file(p)?;
+                if !global.dry_run {
+                    if let Some(src) = args.first() {
+                        if src.starts_with("s3://") {
+                            let uri = require_s3(Some(src), "mv source")?;
+                            let targets: Vec<_> = copied.into_iter().map(s3jet_s3::DeleteTarget::new).collect();
+                            if !targets.is_empty() {
+                                delete_objects_pipelined(engine.client.clone(), &uri.bucket, targets, global.numworkers, global.max_delete).await?;
+                            }
+                        } else {
+                            for path in copied {
+                                let p = PathBuf::from(path);
+                                if p.is_file() {
+                                    std::fs::remove_file(p)?;
+                                }
                             }
                         }
                     }
@@ -929,14 +931,21 @@ pub(crate) async fn list_all(client: &S3Client, bucket: &str, prefix: &str) -> R
         } else {
             client.list_objects_v2(bucket, prefix, None, Some(1000), token.as_deref(), None).await?
         };
+        let last_key = page.objects.last().map(|o| o.key.clone());
         for obj in page.objects { out.push(obj); }
         if !page.is_truncated { break; }
         if client.config.use_list_objects_v1 {
-            marker = page.next_marker.or_else(|| out.last().map(|o| o.key.clone()));
-            if marker.is_none() { break; }
+            let next = page.next_marker.or(last_key);
+            if next.is_none() || next == marker {
+                return Err(S3JetError::Xml("truncated listing did not provide a new marker".into()));
+            }
+            marker = next;
         } else {
-            token = page.next_continuation_token;
-            if token.is_none() { break; }
+            let next = page.next_continuation_token;
+            if next.is_none() || next == token {
+                return Err(S3JetError::Xml("truncated listing did not provide a new continuation token".into()));
+            }
+            token = next;
         }
     }
     Ok(out)
@@ -952,6 +961,21 @@ pub(crate) async fn expand_s3_objects(engine: &TransferEngine, uri: &S3Uri, pref
         let h = engine.client.head_object(&uri.bucket, &uri.key, uri.version_id.as_deref()).await?;
         Ok(vec![s3jet_s3::xml::ObjectInfo { key: uri.key.clone(), size: h.size, etag: h.etag, last_modified: h.last_modified, ..Default::default() }])
     }
+}
+
+fn write_ls_object<W: std::io::Write>(out: &mut W, bucket: &str, obj: s3jet_s3::xml::ObjectInfo, global: &GlobalOpts) -> Result<()> {
+    let name = if global.full_path { format!("s3://{}/{}", bucket, obj.key) } else { obj.key.clone() };
+    if global.json {
+        writeln!(out, "{}", json!({"key":obj.key,"size":obj.size,"etag":obj.etag,"last_modified":obj.last_modified}))?;
+    } else {
+        let size = if global.humanize { humanize_bytes(obj.size) } else { obj.size.to_string() };
+        if global.long_listing {
+            writeln!(out, "{} {} {} {}", obj.last_modified.unwrap_or_default(), size, obj.etag.unwrap_or_default(), name)?;
+        } else {
+            writeln!(out, "{} {}", size, name)?;
+        }
+    }
+    Ok(())
 }
 
 async fn cmd_ls(engine: &TransferEngine, args: &[String], global: &GlobalOpts, filter: &FilterEngine) -> Result<()> {
@@ -971,29 +995,45 @@ async fn cmd_ls(engine: &TransferEngine, args: &[String], global: &GlobalOpts, f
         return Ok(());
     }
     let uri = S3Uri::parse_with_raw(target, global.raw)?;
-    let delimiter = if uri.key.is_empty() && !global.recursive { Some("/") } else { None };
-    let objects = if uri.has_wildcard() {
-        expand_s3_objects(engine, &uri, false).await?
-    } else {
-        let page = engine.client.list_objects_v2(&uri.bucket, &uri.key, delimiter, Some(1000), None, None).await?;
-        for p in page.common_prefixes {
-            println!("DIR s3://{}/{}", uri.bucket, p);
+    let mut out = std::io::BufWriter::new(std::io::stdout());
+    if uri.has_wildcard() {
+        for obj in expand_s3_objects(engine, &uri, false).await? {
+            if filter.allows(&obj.key) {
+                write_ls_object(&mut out, &uri.bucket, obj, global)?;
+            }
         }
-        page.objects
-    };
-    let stdout = std::io::stdout();
-    let mut out = std::io::BufWriter::new(stdout.lock());
-    for obj in objects {
-        if !filter.allows(&obj.key) { continue; }
-        let name = if global.full_path { format!("s3://{}/{}", uri.bucket, obj.key) } else { obj.key.clone() };
-        if global.json {
-            writeln!(out, "{}", json!({"key":obj.key,"size":obj.size,"etag":obj.etag,"last_modified":obj.last_modified}))?;
-        } else {
-            let size = if global.humanize { humanize_bytes(obj.size) } else { obj.size.to_string() };
-            if global.long_listing {
-                writeln!(out, "{} {} {} {}", obj.last_modified.unwrap_or_default(), size, obj.etag.unwrap_or_default(), name)?;
+    } else {
+        let delimiter = if uri.key.is_empty() && !global.recursive { Some("/") } else { None };
+        let mut token = None;
+        let mut marker = None;
+        loop {
+            let page = if engine.client.config.use_list_objects_v1 {
+                engine.client.list_objects_v1(&uri.bucket, &uri.key, delimiter, Some(1000), marker.as_deref()).await?
             } else {
-                writeln!(out, "{} {}", size, name)?;
+                engine.client.list_objects_v2(&uri.bucket, &uri.key, delimiter, Some(1000), token.as_deref(), None).await?
+            };
+            for p in page.common_prefixes {
+                writeln!(out, "DIR s3://{}/{}", uri.bucket, p)?;
+            }
+            let last_key = page.objects.last().map(|o| o.key.clone());
+            for obj in page.objects {
+                if filter.allows(&obj.key) {
+                    write_ls_object(&mut out, &uri.bucket, obj, global)?;
+                }
+            }
+            if !page.is_truncated { break; }
+            if engine.client.config.use_list_objects_v1 {
+                let next = page.next_marker.or(last_key);
+                if next.is_none() || next == marker {
+                    return Err(S3JetError::Xml("truncated listing did not provide a new marker".into()));
+                }
+                marker = next;
+            } else {
+                let next = page.next_continuation_token;
+                if next.is_none() || next == token {
+                    return Err(S3JetError::Xml("truncated listing did not provide a new continuation token".into()));
+                }
+                token = next;
             }
         }
     }
@@ -1012,9 +1052,41 @@ async fn cmd_du(engine: &TransferEngine, args: &[String], global: &GlobalOpts) -
         return Ok(());
     }
     let uri = require_s3(args.first(), "du requires an S3 URI")?;
-    let objects = expand_s3_objects(engine, &uri, true).await?;
-    let total: u64 = objects.iter().map(|o| o.size).sum();
-    if global.json { println!("{}", json!({"bytes":total,"objects":objects.len()})); } else if global.humanize { println!("{}", humanize_bytes(total)); } else { println!("{total}"); }
+    let wildcard = uri.wildcard();
+    let prefix = wildcard.as_ref().map(|w| w.prefix.as_str()).unwrap_or(uri.key.as_str());
+    let mut token = None;
+    let mut marker = None;
+    let mut total = 0u64;
+    let mut count = 0u64;
+    loop {
+        let page = if engine.client.config.use_list_objects_v1 {
+            engine.client.list_objects_v1(&uri.bucket, prefix, None, Some(1000), marker.as_deref()).await?
+        } else {
+            engine.client.list_objects_v2(&uri.bucket, prefix, None, Some(1000), token.as_deref(), None).await?
+        };
+        let last_key = page.objects.last().map(|o| o.key.clone());
+        for obj in page.objects {
+            if wildcard.as_ref().is_none_or(|w| w.is_match(&obj.key)) {
+                total += obj.size;
+                count += 1;
+            }
+        }
+        if !page.is_truncated { break; }
+        if engine.client.config.use_list_objects_v1 {
+            let next = page.next_marker.or(last_key);
+            if next.is_none() || next == marker {
+                return Err(S3JetError::Xml("truncated listing did not provide a new marker".into()));
+            }
+            marker = next;
+        } else {
+            let next = page.next_continuation_token;
+            if next.is_none() || next == token {
+                return Err(S3JetError::Xml("truncated listing did not provide a new continuation token".into()));
+            }
+            token = next;
+        }
+    }
+    if global.json { println!("{}", json!({"bytes":total,"objects":count})); } else if global.humanize { println!("{}", humanize_bytes(total)); } else { println!("{total}"); }
     Ok(())
 }
 
@@ -1056,7 +1128,13 @@ fn source_name(key_or_path: &str) -> String {
 }
 
 fn destination_key(dst: &S3Uri, src_name: &str, multiple: bool) -> String {
-    if multiple || dst.key.ends_with('/') || dst.key.is_empty() {
+    if multiple {
+        if dst.key.is_empty() || dst.key.ends_with('/') {
+            format!("{}{}", dst.key, src_name)
+        } else {
+            format!("{}/{}", dst.key, src_name)
+        }
+    } else if dst.key.ends_with('/') || dst.key.is_empty() {
         format!("{}{}", dst.key, src_name)
     } else {
         dst.key.clone()
@@ -1171,7 +1249,7 @@ pub(crate) async fn cmd_cp(engine: &TransferEngine, args: &[String], global: &Gl
                 }
             }
             if let Some(e) = first_error { return Err(e); }
-            if global.keep_dirs && lp.0.is_dir() {
+            if global.keep_dirs && !global.dry_run && lp.0.is_dir() {
                 for dir in walk_local_dirs(&lp.0, !global.no_follow_symlinks)? {
                     let rel = dir.to_string_lossy().replace('\\', "/");
                     if !filter.allows(&rel) { continue; }
@@ -1202,12 +1280,14 @@ pub(crate) async fn cmd_cp(engine: &TransferEngine, args: &[String], global: &Gl
                 let engine = engine.clone();
                 let bucket = su.bucket.clone();
                 let gpg = gpg.clone();
+                let copied_task = copied.clone();
+                let dry_run = global.dry_run;
                 let slot = slots.clone().acquire_owned().await.map_err(|_| S3JetError::Aborted("copy scheduler closed".into()))?;
                 jobs.push(tokio::spawn(async move {
                     let _slot = slot;
                     let key = obj.key.clone();
                     let stats = engine.download_object(&bucket, &key, dest.clone(), Some(obj.size), obj.etag.as_deref()).await?;
-                    if preserve || decrypt {
+                    if !dry_run && (preserve || decrypt) {
                         let head = engine.client.head_object(&bucket, &key, None).await?;
                         if head.metadata.iter().any(|(k, _)| k == "s3tools-gpgenc") {
                             let encrypted = tokio::fs::read(&dest).await?;
@@ -1226,6 +1306,7 @@ pub(crate) async fn cmd_cp(engine: &TransferEngine, args: &[String], global: &Gl
                             }
                         }
                     }
+                    copied_task.lock().expect("copy tracker lock").push(key);
                     Ok::<s3jet_engine::TransferStats, S3JetError>(stats)
                 }));
             }
@@ -1283,7 +1364,9 @@ pub(crate) async fn cmd_cp(engine: &TransferEngine, args: &[String], global: &Gl
             if let Some(e) = first_error { return Err(e); }
         }
         (StorageUrl::Local(a), StorageUrl::Local(b)) => {
-            if a.0.is_dir() {
+            if global.dry_run {
+                if a.0.is_dir() && !global.recursive { return Err(S3JetError::InvalidUri("directory copy requires --recursive".into())); }
+            } else if a.0.is_dir() {
                 if !global.recursive { return Err(S3JetError::InvalidUri("directory copy requires --recursive".into())); }
                 for x in walk_local(&a.0, true)? {
                     let dst = b.0.join(&x.relative);
@@ -1304,14 +1387,24 @@ pub(crate) async fn cmd_rm(engine: &TransferEngine, args: &[String], global: &Gl
     if args.is_empty() { return Err(S3JetError::InvalidUri("rm requires at least one URI".into())); }
     for a in args {
         let uri = require_s3(Some(a), "rm currently requires S3 URIs")?;
-        let objects = expand_s3_objects(engine, &uri, uri.key.ends_with('/')).await?;
-        if objects.is_empty() && !uri.has_wildcard() {
-            engine.client.delete_object(&uri.bucket, &uri.key, uri.version_id.as_deref()).await?;
-        } else {
-            let keys: Vec<s3jet_s3::DeleteTarget> = objects.into_iter().map(|o| s3jet_s3::DeleteTarget { key: o.key, version_id: o.version_id }).collect();
-            let st = delete_objects_pipelined(engine.client.clone(), &uri.bucket, keys, global.numworkers, global.max_delete).await?;
-            if !st.errors.is_empty() { return Err(S3JetError::Aborted(st.errors.join("; "))); }
+        if !uri.has_wildcard() && !global.recursive && !uri.key.ends_with('/') {
+            if global.dry_run {
+                println!("rm s3://{}/{}", uri.bucket, uri.key);
+            } else {
+                engine.client.delete_object(&uri.bucket, &uri.key, uri.version_id.as_deref()).await?;
+            }
+            continue;
         }
+        let objects = expand_s3_objects(engine, &uri, uri.key.ends_with('/')).await?;
+        let keys: Vec<s3jet_s3::DeleteTarget> = objects.into_iter().map(|o| s3jet_s3::DeleteTarget { key: o.key, version_id: o.version_id }).collect();
+        if global.dry_run {
+            for key in &keys {
+                println!("rm s3://{}/{}", uri.bucket, key.key);
+            }
+            continue;
+        }
+        let st = delete_objects_pipelined(engine.client.clone(), &uri.bucket, keys, global.numworkers, global.max_delete).await?;
+        if !st.errors.is_empty() { return Err(S3JetError::Aborted(st.errors.join("; "))); }
     }
     Ok(())
 }

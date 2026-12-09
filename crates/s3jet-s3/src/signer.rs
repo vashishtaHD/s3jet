@@ -48,18 +48,21 @@ impl SigningCacheKey {
     }
 }
 
-static SIGNING_KEYS: LazyLock<ArcSwap<BTreeMap<SigningCacheKey, Vec<u8>>>> =
+static SIGNING_KEYS: LazyLock<ArcSwap<BTreeMap<SigningCacheKey, [u8; 32]>>> =
     LazyLock::new(|| ArcSwap::from_pointee(BTreeMap::new()));
 static SIGNING_KEYS_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 pub fn uri_encode(s: &str, encode_slash: bool) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(s.len());
     for &b in s.as_bytes() {
         let ok = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') || (!encode_slash && b == b'/');
         if ok {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
         }
     }
     out
@@ -83,11 +86,16 @@ pub fn canonical_query(query: &[(String, String)]) -> String {
         .map(|(k, v)| (encode_query_component(k), encode_query_component(v)))
         .collect();
     encoded.sort();
-    encoded
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect::<Vec<_>>()
-        .join("&")
+    let mut out = String::new();
+    for (index, (key, value)) in encoded.iter().enumerate() {
+        if index != 0 {
+            out.push('&');
+        }
+        out.push_str(key);
+        out.push('=');
+        out.push_str(value);
+    }
+    out
 }
 
 fn normalize_header_value(v: &str) -> String {
@@ -119,21 +127,26 @@ fn hmac_sha256(key: &[u8], data: &str) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
-fn signing_key(secret: &str, date: &str, region: &str, service: &str, access_key_id: &str, secret_fingerprint: u64) -> Vec<u8> {
+fn signing_key(secret: &str, date: &str, region: &str, service: &str, access_key_id: &str, secret_fingerprint: u64) -> [u8; 32] {
     let cache_key = SigningCacheKey::new(date, region, service, access_key_id, secret_fingerprint);
     if let Some(k) = SIGNING_KEYS.load().get(&cache_key) {
-        return k.clone();
+        return *k;
     }
     let _guard = SIGNING_KEYS_LOCK.lock().expect("signing key cache mutex poisoned");
     if let Some(k) = SIGNING_KEYS.load().get(&cache_key) {
-        return k.clone();
+        return *k;
     }
     let k_date = hmac_sha256(format!("AWS4{secret}").as_bytes(), date);
     let k_region = hmac_sha256(&k_date, region);
     let k_service = hmac_sha256(&k_region, service);
-    let k_signing = hmac_sha256(&k_service, "aws4_request");
+    let k_signing_vec = hmac_sha256(&k_service, "aws4_request");
+    let mut k_signing = [0u8; 32];
+    k_signing.copy_from_slice(&k_signing_vec);
     let mut new_map = (**SIGNING_KEYS.load()).clone();
-    new_map.insert(cache_key, k_signing.clone());
+    if new_map.len() >= 64 {
+        new_map.clear();
+    }
+    new_map.insert(cache_key, k_signing);
     SIGNING_KEYS.swap(std::sync::Arc::new(new_map));
     k_signing
 }
@@ -160,12 +173,28 @@ pub fn sign_v4(
     now: OffsetDateTime,
     unsigned_payload: bool,
 ) -> SignedRequest {
-    let (amz_date, date) = format_amz_date(now);
     let payload_hash = if unsigned_payload {
         "UNSIGNED-PAYLOAD".to_string()
     } else {
         sha256_hex(payload)
     };
+    sign_v4_with_payload_hash(method, path, query, headers, &payload_hash, region, service, credentials, now)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sign_v4_with_payload_hash(
+    method: &str,
+    path: &str,
+    query: &[(String, String)],
+    headers: &[(String, String)],
+    payload_hash: &str,
+    region: &str,
+    service: &str,
+    credentials: &Credentials,
+    now: OffsetDateTime,
+) -> SignedRequest {
+    let (amz_date, date) = format_amz_date(now);
+    let payload_hash = payload_hash.to_string();
     let mut all_headers = headers.to_vec();
     all_headers.push(("x-amz-date".into(), amz_date.clone()));
     if let Some(token) = &credentials.session_token {

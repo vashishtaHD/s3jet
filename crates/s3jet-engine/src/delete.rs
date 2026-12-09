@@ -26,15 +26,36 @@ pub async fn delete_objects_pipelined(
         keys.truncate(max);
     }
     let requested = keys.len();
-    let batch_size = if client.config.provider.kind == ProviderKind::Gcs || !client.config.provider.supports_multi_delete { 1 } else { 1000 };
     let max_inflight = max_delete_inflight(numworkers);
+    let mut stats = DeleteStats { requested, deleted: 0, errors: Vec::new() };
+    if client.config.provider.kind == ProviderKind::Gcs || !client.config.provider.supports_multi_delete {
+        let mut pending = keys.into_iter().rev().collect::<Vec<_>>();
+        let mut inflight = FuturesUnordered::new();
+        while !pending.is_empty() || !inflight.is_empty() {
+            while inflight.len() < max_inflight && !pending.is_empty() {
+                let target = pending.pop().expect("pending delete target");
+                let client = client.clone();
+                let bucket_s = bucket.to_string();
+                inflight.push(tokio::spawn(async move {
+                    let key = target.key.clone();
+                    client.delete_object(&bucket_s, &target.key, target.version_id.as_deref()).await.map(|_| key)
+                }));
+            }
+            let Some(joined) = inflight.next().await else { break };
+            match joined {
+                Ok(Ok(_)) => stats.deleted += 1,
+                Ok(Err(e)) => stats.errors.push(e.to_string()),
+                Err(e) => return Err(S3JetError::Io(std::io::Error::other(e.to_string()))),
+            }
+        }
+        return Ok(stats);
+    }
     let mut batches = Vec::new();
-    for chunk in keys.chunks(batch_size) {
+    for chunk in keys.chunks(1000) {
         batches.push(chunk.to_vec());
     }
     batches.reverse();
     let mut inflight = FuturesUnordered::new();
-    let mut stats = DeleteStats { requested, deleted: 0, errors: Vec::new() };
     while !batches.is_empty() || !inflight.is_empty() {
         while inflight.len() < max_inflight && !batches.is_empty() {
             let batch = batches.pop().unwrap_or_default();

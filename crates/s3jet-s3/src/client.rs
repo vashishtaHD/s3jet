@@ -1,12 +1,12 @@
 use crate::eventstream::{EventStreamDecoder, SelectEvent, frame_to_select_event};
-use crate::signer::{canonical_query, canonical_resource_v2, encode_query_component, presign_v2, presign_v4, sign_v2_authorization, sign_v4, uri_encode};
+use crate::signer::{canonical_query, canonical_resource_v2, encode_query_component, presign_v2, presign_v4, sign_v2_authorization, sign_v4, sign_v4_with_payload_hash, uri_encode};
 use crate::transport::{HttpsClient, TransportConfig, build_client};
 use crate::xml;
 use bytes::Bytes;
 use http::header::{HeaderName, HeaderValue};
 use http::{Method, Uri};
 use http_body_util::BodyExt;
-use s3jet_core::{ChecksumAlgorithm, Credentials, ProviderCapabilities, Result, S3JetError, checksum_base64, md5_base64};
+use s3jet_core::{ChecksumAlgorithm, Credentials, ProviderCapabilities, Result, S3JetError, checksum_base64, md5_base64, sha256_hex};
 use std::time::Duration;
 use time::OffsetDateTime;
 
@@ -252,6 +252,8 @@ impl S3Client {
         bucket: Option<&str>,
     ) -> Result<(http::StatusCode, http::HeaderMap, hyper::body::Incoming)> {
         let authority = self.authority_for(bucket);
+        let unsigned_payload = !(self.config.checksum == ChecksumAlgorithm::Sha256 || self.config.sign_payload);
+        let payload_hash = (!unsigned_payload).then(|| sha256_hex(&body));
         let mut last_err = None;
         for attempt in 0..=self.config.max_retries {
             let mut req_headers = Vec::with_capacity(headers.len() + 8);
@@ -275,23 +277,47 @@ impl S3Client {
                         amz_headers.push(("x-amz-security-token".into(), token.clone()));
                         extra_headers.push(("x-amz-security-token".into(), token.clone()));
                     }
-                    let resource = canonical_resource_v2(path, &query);
+                    let signing_path;
+                    let resource_path = if self.virtual_hosted() {
+                        if let Some(bucket) = bucket.filter(|b| !b.is_empty()) {
+                            signing_path = format!("/{bucket}{path}");
+                            signing_path.as_str()
+                        } else {
+                            path
+                        }
+                    } else {
+                        path
+                    };
+                    let resource = canonical_resource_v2(resource_path, &query);
                     authorization = Some(sign_v2_authorization(method.as_str(), content_md5, content_type, &date, &amz_headers, &resource, creds));
                     extra_headers.push(("date".into(), date));
                 } else {
-                    let unsigned = !(self.config.checksum == ChecksumAlgorithm::Sha256 || self.config.sign_payload);
-                    let signed = sign_v4(
-                        method.as_str(),
-                        path,
-                        &query,
-                        &req_headers,
-                        &body,
-                        &self.config.region,
-                        "s3",
-                        creds,
-                        now,
-                        unsigned,
-                    );
+                    let signed = if let Some(hash) = &payload_hash {
+                        sign_v4_with_payload_hash(
+                            method.as_str(),
+                            path,
+                            &query,
+                            &req_headers,
+                            hash,
+                            &self.config.region,
+                            "s3",
+                            creds,
+                            now,
+                        )
+                    } else {
+                        sign_v4(
+                            method.as_str(),
+                            path,
+                            &query,
+                            &req_headers,
+                            &body,
+                            &self.config.region,
+                            "s3",
+                            creds,
+                            now,
+                            true,
+                        )
+                    };
                     authorization = signed.authorization;
                     extra_headers.push(("x-amz-date".into(), signed.amz_date));
                     extra_headers.push(("x-amz-content-sha256".into(), signed.payload_hash));
@@ -761,7 +787,14 @@ impl S3Client {
         let now = OffsetDateTime::now_utc();
         let q = if self.config.signature_v2 {
             let epoch = if expires_is_epoch { expires } else { now.unix_timestamp().max(0) as u64 + expires };
-            presign_v2(method, &path, query, epoch, creds)
+            let signing_path;
+            let resource_path = if self.virtual_hosted() && !bucket.is_empty() {
+                signing_path = format!("/{bucket}{path}");
+                signing_path.as_str()
+            } else {
+                path.as_str()
+            };
+            presign_v2(method, resource_path, query, epoch, creds)
         } else {
             presign_v4(method, &path, query, &authority, expires, &self.config.region, "s3", creds, now)
         };

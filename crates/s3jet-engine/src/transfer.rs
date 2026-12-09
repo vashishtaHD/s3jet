@@ -7,6 +7,7 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use http_body_util::BodyExt;
 use s3jet_core::{Result, S3JetError, md5_hex};
 use s3jet_s3::{ObjectOptions, S3Client};
+use smallvec::SmallVec;
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::path::PathBuf;
@@ -176,10 +177,17 @@ impl TransferEngine {
         }
         let plan = self.plan(size);
         if !plan.multipart {
+            let data = if let Some(data) = opened.small_data {
+                Bytes::from(data)
+            } else {
+                let len = usize::try_from(size).map_err(|_| S3JetError::Config(format!("file size {size} exceeds addressable memory")))?;
+                let pooled = self.pool.acquire(len.max(1)).await?;
+                let pooled = read_open_file_range_pooled(opened.file.clone(), 0, pooled, len).await?;
+                Bytes::from_owner(pooled)
+            };
             let _permit = self.requests.acquire().await.map_err(|_| S3JetError::Aborted("scheduler closed".into()))?;
-            let data = opened.small_data.ok_or_else(|| S3JetError::Aborted("small-file read was not fused".into()))?;
             self.throttle(data.len()).await;
-            self.client.put_object_with_options(bucket, key, Bytes::from(data), &self.opts.object_options).await?;
+            self.client.put_object_with_options(bucket, key, data, &self.opts.object_options).await?;
             return Ok(TransferStats { bytes: size, files: 1, parts: 1 });
         }
 
@@ -292,13 +300,26 @@ impl TransferEngine {
                 return Ok(TransferStats { bytes: 0, files: 1, parts: 0 });
             }
             if !resuming && size <= 256 * 1024 {
-                let out = self.client.get_object(bucket, key, None).await?;
+                let mut response = self.client.get_object_stream(bucket, key, None).await?;
+                let mut chunks: SmallVec<[Bytes; 4]> = SmallVec::new();
+                let mut received = 0usize;
+                while let Some(frame) = response.body.frame().await {
+                    let frame = frame.map_err(|e| S3JetError::Http(e.to_string()))?;
+                    if let Ok(data) = frame.into_data() {
+                        self.throttle(data.len()).await;
+                        received += data.len();
+                        if received as u64 > size {
+                            return Err(S3JetError::Http(format!("download exceeded expected length: expected {size}, got more than {received}")));
+                        }
+                        chunks.push(data);
+                    }
+                }
                 drop(permit);
-                if out.data.len() as u64 != size {
-                    return Err(S3JetError::Http(format!("truncated download: expected {size} bytes, got {}", out.data.len())));
+                if received as u64 != size {
+                    return Err(S3JetError::Http(format!("truncated download: expected {size} bytes, got {received}")));
                 }
                 let disk_permit = self.disk_io.clone().acquire_owned().await.map_err(|_| S3JetError::Aborted("disk scheduler closed".into()))?;
-                self.disk_writers().write(destination, WriteData::Bytes(out.data), false, self.opts.fsync, self.dir_cache.clone(), disk_permit).await?;
+                self.disk_writers().write(destination, WriteData::Chunks(chunks), false, self.opts.fsync, self.dir_cache.clone(), disk_permit).await?;
                 return Ok(TransferStats { bytes: size, files: 1, parts: 1 });
             }
             let mut response = if resuming {
@@ -342,7 +363,10 @@ impl TransferEngine {
             0
         };
         let resume_source = (resume_len > 0).then(|| destination.clone());
-        let mut atomic = AtomicDownload::create_with_source(destination.clone(), size, resume_source)?;
+        let create_destination = destination.clone();
+        let mut atomic = tokio::task::spawn_blocking(move || AtomicDownload::create_with_source(create_destination, size, resume_source))
+            .await
+            .map_err(|e| S3JetError::Io(std::io::Error::other(e.to_string())))??;
         atomic.set_sync_on_close(self.opts.fsync);
         let dl = Arc::new(atomic);
         let part_numbers: Vec<u32> = (1..=plan.parts).filter(|part_number| {
@@ -367,7 +391,7 @@ impl TransferEngine {
                 let permit = sem.acquire_owned().await.map_err(|_| S3JetError::Aborted("scheduler closed".into()))?;
                 let mut response = client.get_object_range_stream(&bucket_s, &key_s, start, end, etag_s.as_deref()).await?;
                 let expected = (end - start + 1) as usize;
-                let flush_size = (2 * 1024 * 1024).min(expected.max(1));
+                let flush_size = (1024 * 1024).min(expected.max(1));
                 let mut buffered = pool.acquire(flush_size).await?;
                 buffered.buf.clear();
                 let mut offset = start;
@@ -388,9 +412,8 @@ impl TransferEngine {
                         let piece = data.split_to(take);
                         buffered.buf.extend_from_slice(&piece);
                         if buffered.buf.len() == flush_size {
-                            let full = std::mem::replace(&mut buffered, pool.acquire(flush_size).await?);
-                            let len = full.buf.len() as u64;
-                            dl2.write_range(offset, Bytes::from_owner(full)).await?;
+                            let len = buffered.buf.len() as u64;
+                            buffered = dl2.write_range_and_recycle(offset, buffered).await?;
                             offset += len;
                         }
                     }
@@ -421,7 +444,11 @@ impl TransferEngine {
             return Err(e);
         }
         match Arc::try_unwrap(dl) {
-            Ok(x) => x.publish()?,
+            Ok(x) => {
+                tokio::task::spawn_blocking(move || x.publish())
+                    .await
+                    .map_err(|e| S3JetError::Io(std::io::Error::other(e.to_string())))??;
+            }
             Err(_) => return Err(S3JetError::Aborted("download file still in use".into())),
         }
         Ok(TransferStats { bytes: size.saturating_sub(resume_len), files: 1, parts: plan.parts as u64 })
@@ -488,7 +515,7 @@ impl TransferEngine {
         let mut first = self.pool.acquire(part_size).await?;
         let first_len = fill_pooled(&mut reader, &mut first.buf, part_size).await?;
         if first_len < part_size {
-            let data = Bytes::copy_from_slice(&first.buf[..first_len]);
+            let data = Bytes::from_owner(first);
             self.throttle(first_len).await;
             self.client.put_object_with_options(bucket, key, data, &self.opts.object_options).await?;
             return Ok(TransferStats { bytes: first_len as u64, files: 1, parts: 1 });
@@ -526,8 +553,20 @@ impl TransferEngine {
                     part_size = (part_size * 2).min(self.client.config.provider.max_part_size as usize);
                 }
                 part_number += 1;
-                let mut next = self.pool.acquire(part_size).await?;
-                let len = fill_pooled(&mut reader, &mut next.buf, part_size).await?;
+                let mut next = match self.pool.acquire(part_size).await {
+                    Ok(next) => next,
+                    Err(e) => {
+                        let _ = self.client.abort_multipart_upload(bucket, key, &upload_id).await;
+                        return Err(e);
+                    }
+                };
+                let len = match fill_pooled(&mut reader, &mut next.buf, part_size).await {
+                    Ok(len) => len,
+                    Err(e) => {
+                        let _ = self.client.abort_multipart_upload(bucket, key, &upload_id).await;
+                        return Err(e);
+                    }
+                };
                 if len == 0 {
                     eof = true;
                 } else {
@@ -615,7 +654,7 @@ impl TransferEngine {
                 Ok::<(u32, Bytes), S3JetError>((part, out.data))
             }
         });
-        let mut stream = stream.buffer_unordered((plan.concurrency * 2).max(1));
+        let mut stream = stream.buffered(plan.concurrency.max(1));
         let mut map = BTreeMap::new();
         let mut next_part = 1u32;
         let mut written = 0u64;
